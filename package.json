@@ -1,17 +1,16 @@
 {
   "name": "gemini-desktop-ctl-acp",
-  "version": "0.2.0",
-  "description": "Standalone Agent Client Protocol (ACP) JSON-RPC stdio plugin for gemini-desktop-ctl with persistent session resume — connect Gemini Desktop to Orca Native Chat UI and ACP clients.",
+  "version": "0.3.0",
+  "description": "Standalone ACP (Agent Client Protocol) JSON-RPC 2.0 adapter plugin for gemini-desktop-ctl with persistent session resume and live model sync",
   "type": "module",
   "license": "MIT",
   "bin": {
     "gemini-desktop-ctl-acp": "./bin/gemini-desktop-ctl-acp.mjs"
   },
   "scripts": {
-    "start": "node ./bin/gemini-desktop-ctl-acp.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20"
   }
 }

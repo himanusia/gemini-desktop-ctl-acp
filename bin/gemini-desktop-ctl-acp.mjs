@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * gemini-desktop-ctl-acp — Standalone ACP (Agent Client Protocol) JSON-RPC 2.0 stdio plugin
- * for gemini-desktop-ctl with persistent session resume.
+ * for gemini-desktop-ctl with persistent session resume and live Gemini Desktop model sync.
  */
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -11,8 +11,28 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { SessionStore } from '../src/session-store.mjs';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const DEFAULT_GDC_BIN = process.env.GEMINI_CTL_BIN || path.join(os.homedir(), '.local', 'bin', 'gemini-desktop-ctl');
+
+export const DEFAULT_MODELS = [
+  { modelId: 'helium', name: 'Helium', description: 'Fast everyday Gemini Desktop model' },
+  { modelId: 'neon', name: 'Neon', description: 'Balanced Gemini Desktop model (default)' },
+  { modelId: 'carbon', name: 'Carbon', description: 'Deepest reasoning Gemini Desktop model' },
+];
+
+export const DEFAULT_MODES = [
+  { id: 'task', name: 'Task', description: 'Gemini Desktop Task mode' },
+  { id: 'chat', name: 'Chat', description: 'Gemini Desktop Chat mode' },
+];
+
+export function normalizeModelId(raw, fallback = 'neon') {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === 'helium' || s.includes('helium') || s.includes('flash') || s.includes('fast')) return 'helium';
+  if (s === 'carbon' || s.includes('carbon') || s.includes('ultra') || s.includes('thinking') || s.includes('deep')) return 'carbon';
+  if (s === 'neon' || s.includes('neon') || s.includes('pro') || s === 'auto' || s === 'default') return 'neon';
+  return fallback;
+}
 
 function defaultRunGdc(args, timeoutMs = 180000) {
   return new Promise((resolve, reject) => {
@@ -53,15 +73,48 @@ function cleanWindowTitle(raw) {
   return String(raw || '').replace(/^Gemini\s+[—-]\s+/i, '').trim();
 }
 
+function buildConfigOptions(currentModeId, currentModelId) {
+  return [
+    {
+      id: 'model',
+      name: 'Model',
+      description: 'Gemini Desktop model',
+      category: 'model',
+      type: 'select',
+      currentValue: currentModelId,
+      options: DEFAULT_MODELS.map((m) => ({
+        value: m.modelId,
+        name: m.name,
+        description: m.description,
+      })),
+    },
+    {
+      id: 'mode',
+      name: 'Mode',
+      description: 'Gemini Desktop chat mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: currentModeId,
+      options: DEFAULT_MODES.map((m) => ({
+        value: m.id,
+        name: m.name,
+        description: m.description,
+      })),
+    },
+  ];
+}
+
 export class GeminiDesktopAcpServer {
   constructor({
     runGdc = defaultRunGdc,
     send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n'),
     sessionsFile,
+    defaultModel = null,
   } = {}) {
     this.runGdc = runGdc;
     this.send = send;
     this.store = new SessionStore(sessionsFile);
+    this.defaultModel = defaultModel ? normalizeModelId(defaultModel) : null;
     this.cancelled = new Set();
   }
 
@@ -75,6 +128,51 @@ export class GeminiDesktopAcpServer {
 
   respondError(id, code, message) {
     this.send({ jsonrpc: '2.0', id, error: { code, message } });
+  }
+
+  async detectLiveModel(fallback = 'neon') {
+    if (this.defaultModel) return this.defaultModel;
+    try {
+      const raw = await this.runGdc(['status', '--json'], 8000);
+      const parsed = JSON.parse(raw);
+      if (parsed?.currentModel) {
+        return normalizeModelId(parsed.currentModel, fallback);
+      }
+    } catch {}
+    return fallback;
+  }
+
+  sessionMetadata(sess) {
+    const currentModeId = sess.mode === 'chat' ? 'chat' : 'task';
+    const currentModelId = normalizeModelId(sess.model, 'neon');
+    return {
+      modes: {
+        currentModeId,
+        availableModes: DEFAULT_MODES,
+      },
+      models: {
+        currentModelId,
+        availableModels: DEFAULT_MODELS,
+      },
+      configOptions: buildConfigOptions(currentModeId, currentModelId),
+    };
+  }
+
+  async applyModelChange(sess, rawModelId) {
+    const nextModel = normalizeModelId(rawModelId, sess.model || 'neon');
+    const updated = this.store.upsert({ id: sess.id, model: nextModel });
+    try {
+      await this.runGdc(['set-model', nextModel, '--json'], 25000);
+    } catch {}
+    const meta = this.sessionMetadata(updated);
+    this.notify('session/update', {
+      sessionId: updated.id,
+      update: {
+        sessionUpdate: 'config_option_update',
+        configOptions: meta.configOptions,
+      },
+    });
+    return meta;
   }
 
   async handleRequest(msg) {
@@ -103,24 +201,22 @@ export class GeminiDesktopAcpServer {
 
     if (method === 'session/new') {
       const sessionId = `gdc_${crypto.randomBytes(6).toString('hex')}`;
-      this.store.upsert({
+      const detectedModel = params.model
+        ? normalizeModelId(params.model)
+        : await this.detectLiveModel('neon');
+      const sess = this.store.upsert({
         id: sessionId,
         chatTitle: null,
         cwd: params.cwd || process.cwd(),
         mode: 'task',
+        model: detectedModel,
         isNew: true,
         lastPrompt: null,
         lastReply: null,
       });
       return this.respond(id, {
         sessionId,
-        modes: {
-          currentModeId: 'task',
-          availableModes: [
-            { id: 'task', name: 'Task', description: 'Gemini Desktop Task mode' },
-            { id: 'chat', name: 'Chat', description: 'Gemini Desktop Chat mode' },
-          ],
-        },
+        ...this.sessionMetadata(sess),
       });
     }
 
@@ -134,7 +230,6 @@ export class GeminiDesktopAcpServer {
         updatedAt: s.updatedAt,
       }));
 
-      // Also include live Gemini Desktop sidebar chats so user can resume existing desktop tabs
       try {
         const raw = await this.runGdc(['list-chats', '--json'], 20000);
         const parsed = JSON.parse(raw);
@@ -162,11 +257,13 @@ export class GeminiDesktopAcpServer {
       let sess = this.store.get(reqId);
       if (!sess) {
         const titleCandidate = reqId.startsWith('title:') ? reqId.slice(6) : reqId;
+        const detectedModel = await this.detectLiveModel('neon');
         sess = this.store.findByChatTitle(titleCandidate) || this.store.upsert({
           id: reqId,
           chatTitle: titleCandidate,
           cwd: params.cwd || process.cwd(),
           mode: 'task',
+          model: detectedModel,
           isNew: false,
           lastPrompt: null,
           lastReply: null,
@@ -181,7 +278,7 @@ export class GeminiDesktopAcpServer {
           const parsedReply = JSON.parse(rawReply);
           if (parsedReply?.reply?.text) {
             replayReply = parsedReply.reply.text;
-            this.store.upsert({ id: sess.id, lastReply: replayReply });
+            sess = this.store.upsert({ id: sess.id, lastReply: replayReply });
           }
         } catch {}
       }
@@ -207,22 +304,58 @@ export class GeminiDesktopAcpServer {
 
       return this.respond(id, {
         sessionId: sess.id,
-        modes: {
-          currentModeId: sess.mode || 'task',
-          availableModes: [
-            { id: 'task', name: 'Task', description: 'Gemini Desktop Task mode' },
-            { id: 'chat', name: 'Chat', description: 'Gemini Desktop Chat mode' },
-          ],
-        },
+        ...this.sessionMetadata(sess),
       });
     }
 
     if (method === 'session/set_mode') {
       const sess = this.store.get(params.sessionId);
       if (sess && params.modeId) {
-        this.store.upsert({ id: sess.id, mode: params.modeId === 'chat' ? 'chat' : 'task' });
+        const updated = this.store.upsert({ id: sess.id, mode: params.modeId === 'chat' ? 'chat' : 'task' });
+        const meta = this.sessionMetadata(updated);
+        this.notify('session/update', {
+          sessionId: updated.id,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: meta.configOptions,
+          },
+        });
       }
       return this.respond(id, {});
+    }
+
+    if (method === 'session/set_model') {
+      const sess = this.store.get(params.sessionId);
+      if (!sess) {
+        return this.respondError(id, -32602, `Unknown sessionId: ${params.sessionId}`);
+      }
+      await this.applyModelChange(sess, params.modelId || params.model);
+      return this.respond(id, {});
+    }
+
+    if (method === 'session/set_config_option') {
+      const sess = this.store.get(params.sessionId);
+      if (!sess) {
+        return this.respondError(id, -32602, `Unknown sessionId: ${params.sessionId}`);
+      }
+      const configId = String(params.configId || '').trim();
+      if (configId === 'model') {
+        const meta = await this.applyModelChange(sess, params.value);
+        return this.respond(id, { configOptions: meta.configOptions });
+      }
+      if (configId === 'mode') {
+        const updated = this.store.upsert({ id: sess.id, mode: params.value === 'chat' ? 'chat' : 'task' });
+        const meta = this.sessionMetadata(updated);
+        this.notify('session/update', {
+          sessionId: updated.id,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: meta.configOptions,
+          },
+        });
+        return this.respond(id, { configOptions: meta.configOptions });
+      }
+      return this.respond(id, { configOptions: this.sessionMetadata(sess).configOptions });
     }
 
     if (method === 'session/cancel') {
@@ -245,10 +378,12 @@ export class GeminiDesktopAcpServer {
       try {
         let replyText = '';
         let chatTitle = sess.chatTitle;
+        const activeModel = sess.model ? normalizeModelId(sess.model) : null;
 
         if (sess.isNew) {
           const sendArgs = ['send', '--new-chat', '--wait', '--timeout', '180000', '--json'];
           if (sess.mode === 'chat') sendArgs.splice(2, 0, '--chat');
+          if (activeModel) sendArgs.splice(2, 0, '--model', activeModel);
           sendArgs.push(text);
           const raw = await this.runGdc(sendArgs, 200000);
           const data = JSON.parse(raw);
@@ -265,7 +400,10 @@ export class GeminiDesktopAcpServer {
           if (chatTitle) {
             await this.runGdc(['switch-chat', chatTitle, '--json'], 30000);
           }
-          const raw = await this.runGdc(['send', '--wait', '--timeout', '180000', '--json', text], 200000);
+          const sendArgs = ['send', '--wait', '--timeout', '180000', '--json'];
+          if (activeModel) sendArgs.splice(1, 0, '--model', activeModel);
+          sendArgs.push(text);
+          const raw = await this.runGdc(sendArgs, 200000);
           const data = JSON.parse(raw);
           if (data.windowTitle && !chatTitle) {
             chatTitle = cleanWindowTitle(data.windowTitle);
@@ -316,6 +454,18 @@ export class GeminiDesktopAcpServer {
   }
 }
 
+function parseCliModel(flags) {
+  for (let i = 0; i < flags.length; i += 1) {
+    if ((flags[i] === '--model' || flags[i] === '-m') && flags[i + 1]) {
+      return flags[i + 1];
+    }
+    if (flags[i].startsWith('--model=')) {
+      return flags[i].slice('--model='.length);
+    }
+  }
+  return null;
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const flags = argv[0] === 'acp' ? argv.slice(1) : argv;
@@ -328,28 +478,39 @@ async function main() {
     try {
       const raw = await defaultRunGdc(['status', '--json'], 20000);
       const data = JSON.parse(raw);
-      console.log(JSON.stringify({ ok: Boolean(data.ok), activeChat: data.activeChat?.title || null }));
+      console.log(JSON.stringify({
+        ok: true,
+        activeChat: data.activeChat?.title || data.window?.title || null,
+        currentModel: data.currentModel || null,
+      }));
       process.exit(0);
     } catch (err) {
-      console.error(err.message);
+      console.error(JSON.stringify({ ok: false, error: err.message }));
       process.exit(1);
     }
   }
 
-  const server = new GeminiDesktopAcpServer();
+  const server = new GeminiDesktopAcpServer({ defaultModel: parseCliModel(flags) });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', (line) => {
+  rl.on('line', async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     try {
       const msg = JSON.parse(trimmed);
-      server.handleRequest(msg).catch((err) => {
-        if (msg.id !== undefined) server.respondError(msg.id, -32603, err.message);
-      });
-    } catch {}
+      await server.handleRequest(msg);
+    } catch (err) {
+      server.respondError(null, -32700, `Parse error: ${err.message}`);
+    }
   });
 }
 
-if (process.argv[1] && import.meta.url === `file://${fs.realpathSync(process.argv[1])}`) {
-  main();
+const isEntrypoint = process.argv[1]
+  ? import.meta.url === `file://${fs.realpathSync(process.argv[1])}`
+  : false;
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    process.stderr.write(`ACP fatal: ${err.message}\n`);
+    process.exit(1);
+  });
 }
