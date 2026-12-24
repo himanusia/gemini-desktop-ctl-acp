@@ -93,6 +93,16 @@ test('ACP server syncs models, handles set_model/set_config_option, and persists
   const sendCall = calls1.find((c) => c[0] === 'send');
   assert.ok(sendCall.includes('--model') && sendCall.includes('neon'));
 
+  // A follow-up names its chat in the same command, so nothing can switch chats in between.
+  await server1.handleRequest({
+    id: 6,
+    method: 'session/prompt',
+    params: { sessionId, prompt: [{ type: 'text', text: 'Lanjut' }] },
+  });
+  const followUp = calls1.filter((c) => c[0] === 'send').at(-1);
+  assert.equal(followUp[followUp.indexOf('--to') + 1], 'Uji Resume');
+  assert.ok(!calls1.some((c) => c[0] === 'switch-chat'));
+
   // Simulate full restart: brand new server instance reading same sessionsFile
   const sent2 = [];
   const calls2 = [];
