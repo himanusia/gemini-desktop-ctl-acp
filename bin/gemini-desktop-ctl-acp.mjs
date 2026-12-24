@@ -397,15 +397,14 @@ export class GeminiDesktopAcpServer {
             replyText = data.reply || `(Gemini Desktop status: ${data.status || 'completed'})`;
           }
         } else {
-          if (chatTitle) {
-            await this.runGdc(['switch-chat', chatTitle, '--json'], 30000);
-          }
-          const sendArgs = ['send', '--wait', '--timeout', '180000', '--json'];
+          const sendArgs = ['send', ...(chatTitle ? ['--to', chatTitle] : []), '--wait', '--timeout', '180000', '--json'];
           if (activeModel) sendArgs.splice(1, 0, '--model', activeModel);
           sendArgs.push(text);
-          const raw = await this.runGdc(sendArgs, 200000);
+          const raw = await this.runGdc(sendArgs, 270000);
           const data = JSON.parse(raw);
-          if (data.windowTitle && !chatTitle) {
+          if (data.chatTitle) {
+            chatTitle = data.chatTitle; // Gemini may have renamed it
+          } else if (data.windowTitle && !chatTitle) {
             chatTitle = cleanWindowTitle(data.windowTitle);
           }
           if (data.status === 'awaiting_approval') {
